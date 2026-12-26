@@ -1,0 +1,70 @@
+# Proof runs for the install.sh change. Lives only on this branch of the fork; not part of the pull request.
+name: proof - install.sh on real distributions
+on:
+  push:
+    branches:
+      - proof-install-incomplete-download
+permissions:
+  contents: read
+env:
+  OLD_URL: https://raw.githubusercontent.com/fluent/fluent-bit/e7117a6d3b8dbec1bc51e73d56793377e80e5fc1/install.sh
+  NEW_URL: https://raw.githubusercontent.com/gallowforge/fluent-bit/858f5646b2d52b695e8b62af8ed3acda1bf9c5d3/install.sh
+jobs:
+  as-file:
+    # the same step as .github/workflows/pr-install-script.yaml
+    name: project test, script run as a file (fix)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run install tests
+        run: |
+          ./packaging/test-release-packages.sh 2>&1 | tee run.log
+        shell: bash
+        env:
+          INSTALL_SCRIPT: ./install.sh
+      - name: Summary
+        if: always()
+        run: |
+          awk '/^Testing /{img=$2; print "TARGET " img} /^Fluent Bit v/{print "  version line for " img ": " $0} /Installation completed/{print "  completed: " img}' run.log | tr -d '\r'
+          echo "targets: $(grep -c '^Testing ' run.log); version lines: $(grep -c '^Fluent Bit v' run.log)"
+  piped:
+    name: project test, curl piped into sh (${{ matrix.which }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        which: [old, new]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run install tests, script piped from curl into sh
+        run: |
+          if [ "${{ matrix.which }}" = old ]; then export INSTALL_SCRIPT="$OLD_URL"; else export INSTALL_SCRIPT="$NEW_URL"; fi
+          curl -sSfL "$INSTALL_SCRIPT" | sha256sum
+          ./packaging/test-release-packages.sh 2>&1 | tee run.log
+        shell: bash
+      - name: Summary
+        if: always()
+        run: |
+          awk '/^Testing /{img=$2; print "TARGET " img} /^Fluent Bit v/{print "  version line for " img ": " $0} /Installation completed/{print "  completed: " img}' run.log | tr -d '\r'
+          echo "targets: $(grep -c '^Testing ' run.log); version lines: $(grep -c '^Fluent Bit v' run.log)"
+  cut:
+    name: a cut download in real containers
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Cut the script before the case statement and pipe it into the distribution's sh
+        run: |
+          curl -sSfL -o old.sh "$OLD_URL"; curl -sSfL -o new.sh "$NEW_URL"; sha256sum old.sh new.sh; wc -c old.sh new.sh
+          for image in ubuntu:24.04 debian:13 almalinux:9 rockylinux/rockylinux:9 amazonlinux:2023 quay.io/centos/centos:stream9; do
+            for v in "old 39" "new 45" "old 57" "new 63"; do
+              set -- $v
+              echo "=== $image: head -n $2 $1.sh | sh"
+              docker run --rm -v "$PWD/$1.sh:/install.sh:ro" "$image" sh -c 'echo "sh is $(readlink -f /bin/sh)"; head -n '"$2"' /install.sh | sh; echo "exit $?"; ls /opt/fluent-bit/bin/fluent-bit 2>&1' || true
+            done
+          done
