@@ -1,0 +1,35 @@
+# Proof run for the install.sh change with the real sudo. Lives only on this branch of the fork; not part of the pull request.
+name: proof - install.sh with the real sudo
+on:
+  push:
+    branches:
+      - proof-install-incomplete-download
+permissions:
+  contents: read
+env:
+  OLD_URL: https://raw.githubusercontent.com/fluent/fluent-bit/e7117a6d3b8dbec1bc51e73d56793377e80e5fc1/install.sh
+  NEW_URL: https://raw.githubusercontent.com/gallowforge/fluent-bit/858f5646b2d52b695e8b62af8ed3acda1bf9c5d3/install.sh
+jobs:
+  runner-sudo:
+    # the runner user is not root, so this takes the sudo path of the script with the real sudo and the real apt
+    name: curl piped into sh on the runner itself, real sudo (${{ matrix.which }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        which: [old, new]
+    steps:
+      - name: Whole script, then a cut one
+        run: |
+          set +e +o pipefail
+          if [ "${{ matrix.which }}" = old ]; then URL="$OLD_URL"; N=57; else URL="$NEW_URL"; N=63; fi
+          id -u; readlink -f /bin/sh; ls /opt/fluent-bit 2>&1 || true
+          curl -sSfL -o script.sh "$URL"; sha256sum script.sh
+          echo "=== cut: head -n $N | sh"
+          head -n "$N" script.sh | sh; echo "exit $?"
+          ls /opt/fluent-bit/bin/fluent-bit /etc/apt/sources.list.d/fluent-bit.list 2>&1 || true
+          echo "=== whole script: curl | sh"
+          curl -sSfL "$URL" | sh; echo "exit $?"
+          /opt/fluent-bit/bin/fluent-bit --version
+          cat /etc/apt/sources.list.d/fluent-bit.list
