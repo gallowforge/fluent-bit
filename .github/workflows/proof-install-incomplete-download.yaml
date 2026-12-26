@@ -1,7 +1,9 @@
 # Proof runs for the install.sh change. Lives only on this branch of the fork; not part of the pull request.
 name: proof - install.sh on real distributions
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - proof-install-incomplete-download
 permissions:
   contents: read
 env:
@@ -43,7 +45,7 @@ jobs:
       - name: Run install tests, script piped from curl into sh
         run: |
           if [ "${{ matrix.which }}" = old ]; then export INSTALL_SCRIPT="$OLD_URL"; else export INSTALL_SCRIPT="$NEW_URL"; fi
-          curl -sSfL "$INSTALL_SCRIPT" | sha256sum
+          curl -sSfL --retry 5 "$INSTALL_SCRIPT" | sha256sum
           ./packaging/test-release-packages.sh 2>&1 | tee run.log
         shell: bash
       - name: Summary
@@ -58,7 +60,7 @@ jobs:
     steps:
       - name: Cut the script before the case statement and pipe it into the distribution's sh
         run: |
-          curl -sSfL -o old.sh "$OLD_URL"; curl -sSfL -o new.sh "$NEW_URL"; sha256sum old.sh new.sh; wc -c old.sh new.sh
+          curl -sSfL --retry 5 -o old.sh "$OLD_URL"; curl -sSfL --retry 5 -o new.sh "$NEW_URL"; sha256sum old.sh new.sh; wc -c old.sh new.sh
           for image in ubuntu:24.04 debian:13 almalinux:9 rockylinux/rockylinux:9 amazonlinux:2023 quay.io/centos/centos:stream9; do
             for v in "old 39" "new 45" "old 57" "new 63"; do
               set -- $v

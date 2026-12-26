@@ -25,11 +25,11 @@ jobs:
           set +e +o pipefail
           if [ "${{ matrix.which }}" = old ]; then URL="$OLD_URL"; N=57; else URL="$NEW_URL"; N=63; fi
           id -u; readlink -f /bin/sh; ls /opt/fluent-bit 2>&1 || true
-          curl -sSfL -o script.sh "$URL"; sha256sum script.sh
+          curl -sSfL --retry 5 -o script.sh "$URL"; sha256sum script.sh
           echo "=== cut: head -n $N | sh"
           head -n "$N" script.sh | sh; echo "exit $?"
           ls /opt/fluent-bit/bin/fluent-bit /etc/apt/sources.list.d/fluent-bit.list 2>&1 || true
           echo "=== whole script: curl | sh"
-          curl -sSfL "$URL" | sh; echo "exit $?"
+          curl -sSfL --retry 5 "$URL" | sh; echo "exit $?"
           /opt/fluent-bit/bin/fluent-bit --version
           cat /etc/apt/sources.list.d/fluent-bit.list
