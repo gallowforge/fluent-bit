@@ -30,6 +30,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-9 g++-9 clang-12 libsystemd-dev gcovr libyaml-dev libbpf-dev linux-tools-common libfaketime
           openssl version
+          dpkg -s libfaketime | grep -E '^(Package|Version)'
 
       - name: Install cmake
         uses: jwlawson/actions-setup-cmake@0d6a7d60b009d01c9e7523be22153ff8f19460d3 # v2.2.0
@@ -67,8 +68,8 @@ jobs:
             -DFLB_WITHOUT_flb-it-fstore=1 -DFLB_WITHOUT_flb-rt-out_elasticsearch=1 \
             -DFLB_WITHOUT_flb-rt-out_td=1 -DFLB_WITHOUT_flb-rt-out_forward=1 \
             -DFLB_WITHOUT_flb-rt-in_disk=1 -DFLB_WITHOUT_flb-rt-in_proc=1 ..
-          cmake --build . --parallel "$(nproc)" --target flb-rt-in_tcp
-          ls -la bin/flb-rt-in_tcp
+          cmake --build . --parallel "$(nproc)" --target flb-rt-in_tcp flb-rt-out_s3
+          ls -la bin/flb-rt-in_tcp bin/flb-rt-out_s3
           ldd bin/flb-rt-in_tcp | grep -E 'ssl|crypto'
 
       - name: Write the runner script and a C clock probe
@@ -125,14 +126,22 @@ jobs:
           all=$?
           cat "$logs/$label-all.log"
           echo "::endgroup::"
-          echo "RESULT files=$FILES clock=$label two_crl_tests_exit=$crl whole_binary_exit=$all"
+          # flb-rt-out_s3 also names ca_certificate.pem (as tls.ca_file, no handshake).
+          # Its result is recorded but does not decide the step.
+          echo "::group::flb-rt-out_s3, the whole binary"
+          timeout 900 ./bin/flb-rt-out_s3 > "$logs/$label-out_s3.log" 2>&1
+          s3=$?
+          cat "$logs/$label-out_s3.log"
+          echo "::endgroup::"
+          echo "RESULT files=$FILES clock=$label two_crl_tests_exit=$crl whole_binary_exit=$all out_s3_exit=$s3"
+          grep -E '^(SUCCESS|FAILED):' "$logs/$label-out_s3.log" || true
           echo "-- per test, two CRL tests"
           grep -E '^Test [a-z_0-9]+\.\.\.' "$logs/$label-crl.log" || true
           grep -E '^(SUCCESS|FAILED):' "$logs/$label-crl.log" || true
           echo "-- per test, whole binary"
           grep -E '^Test [a-z_0-9]+\.\.\.' "$logs/$label-all.log" || true
           grep -E '^(SUCCESS|FAILED):' "$logs/$label-all.log" || true
-          echo "files=$FILES clock=$label two_crl_tests_exit=$crl whole_binary_exit=$all" >> "$logs/results.txt"
+          echo "files=$FILES clock=$label two_crl_tests_exit=$crl whole_binary_exit=$all out_s3_exit=$s3" >> "$logs/results.txt"
           [ "$crl" = 0 ] && [ "$all" = 0 ]
           END
           chmod +x "$RUNNER_TEMP/at.sh"
