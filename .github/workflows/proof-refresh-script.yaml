@@ -1,0 +1,211 @@
+name: proof
+
+# Fork only. Builds flb-rt-in_tcp and runs it with the clock moved by libfaketime, once with the files as they are and once after the script has renewed them.
+
+on:
+  push:
+    branches: [proof-refresh-script]
+
+permissions:
+  contents: read
+
+env:
+  SCRIPT_REF: aeeb1a293c95a1e93aa424c70dec1c12026b00d0
+
+jobs:
+  in_tcp:
+    name: ${{ matrix.files }} files
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        files: [present, refreshed]
+    steps:
+      - name: Setup environment (as unit-tests.yaml, plus libfaketime)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-9 g++-9 clang-12 libsystemd-dev gcovr libyaml-dev libbpf-dev linux-tools-common libfaketime
+          openssl version
+          dpkg -s libfaketime | grep -E '^(Package|Version)'
+
+      - name: Install cmake
+        uses: jwlawson/actions-setup-cmake@0d6a7d60b009d01c9e7523be22153ff8f19460d3 # v2.2.0
+        with:
+          cmake-version: "3.31.6"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SCRIPT_REF }}
+
+      - name: Run the script (Ubuntu's sh is dash)
+        if: matrix.files == 'refreshed'
+        run: |
+          tests/runtime/data/tls/refresh_mtls_fixtures.sh
+          git status --short
+
+      - name: The files under test
+        run: |
+          git log -1 --format='%H %s'
+          cd tests/runtime/data/tls
+          for f in ca_certificate client_certificate client_certificate_revoked; do
+            echo "-- $f.pem"
+            openssl x509 -in $f.pem -noout -subject -issuer -serial -dates
+          done
+          echo "-- crl.pem"
+          openssl crl -in crl.pem -noout -issuer -lastupdate -nextupdate
+          openssl crl -in crl.pem -noout -text | grep -A1 'Serial Number'
+          sha256sum *.pem
+
+      - name: Build flb-rt-in_tcp (configure options of .github/scripts/run-unit-tests.sh)
+        env:
+          CC: gcc
+          CXX: g++
+        run: |
+          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-9 90
+          sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-9 90
+          cd build
+          cmake -DFLB_BACKTRACE=Off -DFLB_SHARED_LIB=Off -DFLB_DEBUG=On \
+            -DFLB_ALL=On -DFLB_EXAMPLES=Off -DFLB_TESTS_INTERNAL=On -DFLB_TESTS_RUNTIME=On \
+            -DFLB_JEMALLOC=Off \
+            -DFLB_WITHOUT_flb-it-fstore=1 -DFLB_WITHOUT_flb-rt-out_elasticsearch=1 \
+            -DFLB_WITHOUT_flb-rt-out_td=1 -DFLB_WITHOUT_flb-rt-out_forward=1 \
+            -DFLB_WITHOUT_flb-rt-in_disk=1 -DFLB_WITHOUT_flb-rt-in_proc=1 ..
+          cmake --build . --parallel "$(nproc)" --target flb-rt-in_tcp
+          ls -la bin/flb-rt-in_tcp
+          ldd bin/flb-rt-in_tcp | grep -E 'ssl|crypto'
+
+      - name: Write the runner script and a C clock probe
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          cat > "$RUNNER_TEMP/now.c" <<'END'
+          #include <stdio.h>
+          #include <time.h>
+          int main(void)
+          {
+              char buf[64];
+              time_t t = time(NULL);
+              strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S UTC", gmtime(&t));
+              printf("time() in a C program: %s\n", buf);
+              return 0;
+          }
+          END
+          gcc -o "$RUNNER_TEMP/now" "$RUNNER_TEMP/now.c"
+          cat > "$RUNNER_TEMP/at.sh" <<'END'
+          #!/bin/bash
+          # usage: at.sh <label> <"now" or a UTC time for libfaketime>
+          set -u
+          label=$1
+          at=$2
+          logs="$RUNNER_TEMP/logs"
+          tls="$GITHUB_WORKSPACE/tests/runtime/data/tls"
+          export TZ=UTC
+          if [ "$at" != now ]; then
+              export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
+              export FAKETIME="@$at"
+              export DONT_FAKE_MONOTONIC=1
+          fi
+          echo "LD_PRELOAD=${LD_PRELOAD:-} FAKETIME=${FAKETIME:-}"
+          echo "::group::clock as the programs see it"
+          date -u
+          "$RUNNER_TEMP/now"
+          echo "::endgroup::"
+          echo "::group::openssl verify with the CRL at this clock"
+          for c in client_certificate client_certificate_revoked; do
+              openssl verify -CAfile "$tls/ca_certificate.pem" -CRLfile "$tls/crl.pem" \
+                  -crl_check "$tls/$c.pem" 2>&1
+              echo "openssl verify $c.pem: exit $?"
+          done
+          echo "::endgroup::"
+          cd "$GITHUB_WORKSPACE/build"
+          echo "::group::flb-rt-in_tcp, the two CRL tests"
+          timeout 300 ./bin/flb-rt-in_tcp tcp_with_tls_crl_valid_client tcp_with_tls_crl_revoked_client \
+              > "$logs/$label-crl.log" 2>&1
+          crl=$?
+          cat "$logs/$label-crl.log"
+          echo "::endgroup::"
+          echo "::group::flb-rt-in_tcp, the whole binary"
+          timeout 900 ./bin/flb-rt-in_tcp > "$logs/$label-all.log" 2>&1
+          all=$?
+          cat "$logs/$label-all.log"
+          echo "::endgroup::"
+          echo "RESULT files=$FILES clock=$label two_crl_tests_exit=$crl whole_binary_exit=$all"
+          echo "-- per test, two CRL tests"
+          grep -E '^Test [a-z_0-9]+\.\.\.' "$logs/$label-crl.log" || true
+          grep -E '^(SUCCESS|FAILED):' "$logs/$label-crl.log" || true
+          echo "-- per test, whole binary"
+          grep -E '^Test [a-z_0-9]+\.\.\.' "$logs/$label-all.log" || true
+          grep -E '^(SUCCESS|FAILED):' "$logs/$label-all.log" || true
+          echo "files=$FILES clock=$label two_crl_tests_exit=$crl whole_binary_exit=$all" >> "$logs/results.txt"
+          [ "$crl" = 0 ] && [ "$all" = 0 ]
+          END
+          chmod +x "$RUNNER_TEMP/at.sh"
+
+      - name: "clock: today"
+        if: ${{ !cancelled() }}
+        env:
+          FILES: ${{ matrix.files }}
+        run: $RUNNER_TEMP/at.sh today now
+
+      - name: "clock: 2027-06-14 12:00 UTC (the day before the files end)"
+        if: ${{ !cancelled() }}
+        env:
+          FILES: ${{ matrix.files }}
+        run: $RUNNER_TEMP/at.sh 2027-06-14 "2027-06-14 12:00:00"
+
+      - name: "clock: 2027-06-16 12:00 UTC (the day after)"
+        if: ${{ !cancelled() }}
+        env:
+          FILES: ${{ matrix.files }}
+        run: $RUNNER_TEMP/at.sh 2027-06-16 "2027-06-16 12:00:00"
+
+      - name: "clock: 2040-01-01 12:00 UTC"
+        if: ${{ !cancelled() }}
+        env:
+          FILES: ${{ matrix.files }}
+        run: $RUNNER_TEMP/at.sh 2040-01-01 "2040-01-01 12:00:00"
+
+      - name: Results
+        if: ${{ !cancelled() }}
+        run: cat "$RUNNER_TEMP/logs/results.txt"
+
+      - name: Upload the test logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: in_tcp-logs-${{ matrix.files }}
+          path: ${{ runner.temp }}/logs/
+
+  commit-lint:
+    name: commit lint on the fix commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SCRIPT_REF }}
+          fetch-depth: 0
+      - name: Fetch base branch
+        run: git fetch origin master:refs/remotes/origin/master
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.10'
+      - run: pip install gitpython
+      - name: Commit prefix checker, HEAD
+        run: |
+          git log -1 --format='%H%n%an <%ae>%n%s%n%n%b'
+          python .github/scripts/commit_prefix_check.py
+      - name: Commit prefix checker, as on a pull request against master
+        run: |
+          git log --oneline origin/master..HEAD
+          GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=master python .github/scripts/commit_prefix_check.py
+      - name: Subject pattern of pr-commit-message.yaml
+        run: |
+          python - <<'END'
+          import re, subprocess, sys
+          subject = subprocess.check_output(["git", "log", "-1", "--format=%s"], text=True).strip()
+          pattern = r'''^[a-z0-9A-Z\-_\s\,\.\/]+\:[ ]{0,1}[a-zA-Z]+[a-zA-Z0-9 \-\.\:_\#\(\)=\/'\"\,><\+\[\]\!\*\\]+$'''
+          ok = re.match(pattern, subject) is not None
+          print(subject, "->", "matches" if ok else "does NOT match")
+          sys.exit(0 if ok else 1)
+          END
